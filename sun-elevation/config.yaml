@@ -12,7 +12,7 @@ init: false
 # Publish uncomments this before the first release. While it is set,
 # the Supervisor pulls the image and ignores the Dockerfile, so keep it
 # commented out when you test this folder in local_apps.
-image: ghcr.io/jddnet/sun-elevation
+# image: ghcr.io/jddnet/sun-elevation
 options:
   log_level: info
   interval: 60
