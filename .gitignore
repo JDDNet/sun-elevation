@@ -3,3 +3,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+
+# macOS
+.DS_Store
+
+# Claude Code local settings and session worktrees
+.claude/settings.local.json
+.claude/worktrees/
