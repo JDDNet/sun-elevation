@@ -1,0 +1,215 @@
+# Release on a vX.Y.Z tag: build signed images for each architecture, publish
+# the multi-arch image (the `image` in config.yaml, tags X.Y.Z and latest),
+# and only then commit the version and CHANGELOG.md bump to main, so users
+# never see a version whose image is missing.
+# Installed by the ha-app-publish skill; Renovate bumps the pins.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  APP_DIR: sun-elevation
+  # Cosign identity of the ghcr.io/home-assistant/base* images.
+  BASE_SIGNER: ^https://github\.com/home-assistant/docker-base/\.github/workflows/build-base-image\.yml@refs/tags/[0-9]+\.[0-9]+\.[0-9]+$
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      architectures: ${{ steps.info.outputs.architectures }}
+      base_image: ${{ steps.info.outputs.base_image }}
+      description: ${{ steps.info.outputs.description }}
+      image_name: ${{ steps.info.outputs.image_name }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      name: ${{ steps.info.outputs.name }}
+      registry_prefix: ${{ steps.info.outputs.registry_prefix }}
+      url: ${{ steps.info.outputs.url }}
+      version: ${{ steps.info.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the tag and read the app
+        id: info
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          config="$APP_DIR/config.yaml"
+          changelog="$APP_DIR/CHANGELOG.md"
+
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            fail "Tag $TAG is not vX.Y.Z"
+          version="${TAG#v}"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            fail "Tag $TAG is not on main; tag a commit of main"
+
+          current=$(yq '.version' "$config")
+          newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)
+          [[ "$newest" == "$version" ]] ||
+            fail "Tag $TAG is older than version $current in $config"
+          grep -qxF "## $version" "$changelog" || grep -qx '## Unreleased' "$changelog" ||
+            fail "$changelog has neither '## $version' nor '## Unreleased'"
+
+          image=$(yq '.image // ""' "$config")
+          [[ "$image" =~ ^[a-z0-9.-]+/[a-z0-9._/-]+$ && "$image" != *"{arch}"* ]] ||
+            fail "image in $config must be a lowercase multi-arch name without a tag, like ghcr.io/<owner>/<repo>"
+
+          base=$(sed -n 's/^ARG BUILD_FROM=//p' "$APP_DIR/Dockerfile" | head -n 1)
+          if [[ "$base" =~ ^ghcr\.io/home-assistant/(base|base-python|base-debian|base-ubuntu)(:|@) ]]; then
+            echo "base_image=$base" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::Base image '$base' has no known Cosign signer; it is not verified"
+          fi
+
+          {
+            echo "version=$version"
+            echo "architectures=$(yq --output-format=json --indent=0 '.arch' "$config")"
+            echo "image_name=${image##*/}"
+            echo "registry_prefix=${image%/*}"
+            echo "name=$(yq '.name' "$config")"
+            echo "description=$(yq '.description' "$config")"
+            echo "url=$(yq '.url // ""' "$config")"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Prepare the build matrix
+        id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ steps.info.outputs.architectures }}
+          image-name: ${{ steps.info.outputs.image_name }}
+          registry-prefix: ${{ steps.info.outputs.registry_prefix }}
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # Cosign keyless signing
+      packages: write # push to GHCR
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, push and sign the image
+        uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          # A release starts from a clean build cache.
+          cache-gha: "false"
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          context: ./${{ env.APP_DIR }}
+          cosign-base-identity: ${{ needs.prepare.outputs.base_image && env.BASE_SIGNER || '' }}
+          cosign-base-verify: ${{ needs.prepare.outputs.base_image }}
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.prepare.outputs.version }}
+            latest
+          labels: |
+            io.hass.type=app
+            io.hass.name=${{ needs.prepare.outputs.name }}
+            io.hass.description=${{ needs.prepare.outputs.description }}
+            ${{ needs.prepare.outputs.url && format('io.hass.url={0}', needs.prepare.outputs.url) || '' }}
+          push: "true"
+          skip-existing: ${{ needs.prepare.outputs.version }}
+          version: ${{ needs.prepare.outputs.version }}
+
+  manifest:
+    name: Publish the multi-arch image
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # Cosign keyless signing
+      packages: write # push to GHCR
+    steps:
+      - name: Publish and sign the manifest
+        uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ needs.prepare.outputs.architectures }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          image-name: ${{ needs.prepare.outputs.image_name }}
+          image-tags: |
+            ${{ needs.prepare.outputs.version }}
+            latest
+          registry-prefix: ${{ needs.prepare.outputs.registry_prefix }}
+          skip-existing: ${{ needs.prepare.outputs.version }}
+
+  bump:
+    name: Commit the version bump to main
+    needs:
+      - prepare
+      - manifest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the bump commit to main
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          # This job pushes with these credentials and uploads no artifacts.
+          persist-credentials: true # zizmor: ignore[artipacked]
+
+      - name: Set version and the CHANGELOG.md heading
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+          config="$APP_DIR/config.yaml"
+          changelog="$APP_DIR/CHANGELOG.md"
+
+          [[ $(grep -c '^version: ' "$config") == 1 ]] ||
+            fail "$config needs exactly one top-level 'version:' line"
+          current=$(yq '.version' "$config")
+          newest=$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n 1)
+          [[ "$newest" == "$VERSION" ]] ||
+            fail "main already has the newer version $current; images for $VERSION are published, main is left as is"
+
+          sed -i -E "s/^version: .*/version: \"$VERSION\"/" "$config"
+          if ! grep -qxF "## $VERSION" "$changelog"; then
+            sed -i "0,/^## Unreleased\$/s//## $VERSION/" "$changelog"
+          fi
+          grep -qxF "## $VERSION" "$changelog" ||
+            fail "$changelog on main has neither '## $VERSION' nor '## Unreleased'"
+
+      - name: Commit and push
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if git diff --quiet; then
+            echo "main already says version $VERSION; nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --all --message "Release $VERSION"
+          git push origin HEAD:main

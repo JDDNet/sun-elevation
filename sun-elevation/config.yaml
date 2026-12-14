@@ -1,0 +1,27 @@
+# https://contributors.home-assistant.io/apps/reference/configuration/
+# Keys at their default value are left out: the app linter rejects them.
+name: Sun elevation
+version: "0.1.0"
+slug: sun-elevation
+description: "Publishes the sun's elevation to Home Assistant over MQTT."
+url: https://github.com/JDDNet/sun-elevation
+arch:
+  - aarch64
+  - amd64
+init: false
+# Publish uncomments this before the first release. While it is set,
+# the Supervisor pulls the image and ignores the Dockerfile, so keep it
+# commented out when you test this folder in local_apps.
+image: ghcr.io/jddnet/sun-elevation
+options:
+  log_level: info
+  interval: 60
+schema:
+  log_level: list(trace|debug|info|notice|warning|error|fatal)
+  interval: int(10,3600)
+homeassistant: 2026.12.0
+ingress: true
+panel_icon: mdi:weather-sunny
+services:
+  - mqtt:need
+homeassistant_api: true

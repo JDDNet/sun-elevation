@@ -1,0 +1,12 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# Starts the app. Platform environment only: all logic lives in Python.
+
+export PYTHONUNBUFFERED=1
+
+# Match Bashio's own log lines (this script and finish) to the app's option.
+# Python reads the same option from /data/options.json itself.
+bashio::log.level "$(jq --raw-output '.log_level // "info"' /data/options.json 2>/dev/null || echo info)"
+
+bashio::log.info "Starting Sun elevation..."
+exec python3 -m sun_elevation
