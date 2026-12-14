@@ -1,7 +1,8 @@
 # Release on a vX.Y.Z tag: build signed images for each architecture, publish
 # the multi-arch image (the `image` in config.yaml, tags X.Y.Z and latest),
-# and only then commit the version and CHANGELOG.md bump to main, so users
-# never see a version whose image is missing.
+# and only once anyone can pull it commit the version and CHANGELOG.md bump
+# (and, on the first release, the uncommented `image:`) to main, so users
+# never see a version whose image they can't pull.
 # Installed by the ha-app-publish skill; Renovate bumps the pins.
 name: Release
 
@@ -69,7 +70,8 @@ jobs:
           grep -qxF "## $version" "$changelog" || grep -qx '## Unreleased' "$changelog" ||
             fail "$changelog has neither '## $version' nor '## Unreleased'"
 
-          image=$(yq '.image // ""' "$config")
+          # The line stays commented out until the bump job sees the image is public.
+          image=$(sed -n -E 's/^(# ?)?image: *//p' "$config" | head -n 1 | tr -d "\"'")
           [[ "$image" =~ ^[a-z0-9.-]+/[a-z0-9._/-]+$ && "$image" != *"{arch}"* ]] ||
             fail "image in $config must be a lowercase multi-arch name without a tag, like ghcr.io/<owner>/<repo>"
 
@@ -176,9 +178,32 @@ jobs:
           # This job pushes with these credentials and uploads no artifacts.
           persist-credentials: true # zizmor: ignore[artipacked]
 
-      - name: Set version and the CHANGELOG.md heading
+      - name: Check anyone can pull the image
+        env:
+          REGISTRY_PREFIX: ${{ needs.prepare.outputs.registry_prefix }}
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if [[ "$REGISTRY_PREFIX" != ghcr.io/* ]]; then
+            echo "::warning::$REGISTRY_PREFIX is not GHCR; anonymous pull access is not checked"
+            exit 0
+          fi
+          repo="${REGISTRY_PREFIX#ghcr.io/}/$IMAGE_NAME"
+          if token=$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -er .token) &&
+            curl -fsS -o /dev/null -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.oci.image.index.v1+json" \
+              -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+              "https://ghcr.io/v2/$repo/manifests/$VERSION"; then
+            echo "ghcr.io/$repo:$VERSION is public"
+          else
+            echo "::error::ghcr.io/$repo:$VERSION is pushed but not public, so Home Assistant can't pull it. Make the package public (github.com > your packages > $IMAGE_NAME > Package settings > Change visibility > Public), then use Re-run failed jobs on this run."
+            exit 1
+          fi
+
+      - name: Set version, the CHANGELOG.md heading and image
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE: ${{ needs.prepare.outputs.registry_prefix }}/${{ needs.prepare.outputs.image_name }}
         run: |
           fail() {
             echo "::error::$*"
@@ -200,6 +225,10 @@ jobs:
           fi
           grep -qxF "## $VERSION" "$changelog" ||
             fail "$changelog on main has neither '## $VERSION' nor '## Unreleased'"
+
+          sed -i -E 's/^# ?image: /image: /' "$config"
+          [[ $(yq '.image // ""' "$config" | tr -d "\"'") == "$IMAGE" ]] ||
+            fail "$config on main needs one 'image: $IMAGE' line (commented out or not)"
 
       - name: Commit and push
         env:

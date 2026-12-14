@@ -53,9 +53,10 @@ jobs:
 
       - name: shellcheck
         run: |
-          # Every S6 service's run and finish, as check.sh does.
+          # Every S6 service's run and finish, and every *.sh in the app folder, as check.sh does.
           shopt -s nullglob
           scripts=("$APP_DIR"/rootfs/etc/s6-overlay/s6-rc.d/*/run "$APP_DIR"/rootfs/etc/s6-overlay/s6-rc.d/*/finish)
+          while IFS= read -r script; do scripts+=("$script"); done < <(find "$APP_DIR" -name .venv -prune -o -type f -name '*.sh' -print | sort)
           if [[ ${#scripts[@]} -eq 0 ]]; then
             echo "::error::no run or finish under $APP_DIR/rootfs/etc/s6-overlay/s6-rc.d/*/"
             exit 1
